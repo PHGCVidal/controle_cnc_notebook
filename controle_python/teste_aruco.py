@@ -3,12 +3,14 @@ import numpy as np
 import math
 import serial
 import time
-from painel import Painel, screen_size
+from painel import Painel, atalho_janela, janela_aberta, screen_size
+from identificacao import executar_identificacao
+from analise_ensaio import executar_analise
 
 
 ID_EIXO = 1
 ID_POSICAO = 0
-CAMERA_INDEX = 0
+CAMERA_INDEX = 1
 
 CAMERA_MATRIX = np.array([
     [879.76488,   0.00000, 313.06010],
@@ -26,9 +28,12 @@ OFFSET_POS_3D  = np.array([0.0, 28.0, 0.0], dtype=np.float32)
 
 
 
-PORTA = 'COM5'
+PORTA = 'COM3'
 BAUDRATE = 115200
 TAXA_ENVIO_SEGUNDOS = 0.2
+FREQUENCIA_HOME_HZ = 1400.0
+FREQUENCIA_AJUSTE_HOME_HZ = 100.0
+QUADROS_CONFIRMACAO_HOME = 4
 TAMANHO_ALVO_MM = 32.0
 CRITERIO_ERRO = 0.05  
 TOLERANCIA_MM = TAMANHO_ALVO_MM * CRITERIO_ERRO
@@ -93,6 +98,7 @@ def create_aruco_detector():
     aruco = cv2.aruco
     dictionary = aruco.getPredefinedDictionary(aruco.DICT_4X4_50)
     params = aruco.DetectorParameters()
+    params.cornerRefinementMethod = aruco.CORNER_REFINE_SUBPIX
     if hasattr(aruco, "ArucoDetector"):
         detector = aruco.ArucoDetector(dictionary, params)
         def detect(gray): return detector.detectMarkers(gray)
@@ -110,7 +116,7 @@ def main():
     largura, altura = screen_size()
     painel = Painel(largura, altura)
     cv2.namedWindow(janela, cv2.WINDOW_NORMAL)
-    cv2.setWindowProperty(janela, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+    cv2.resizeWindow(janela, round(largura * 0.85), round(altura * 0.8))
     cv2.setMouseCallback(janela, painel.mouse)
 
     esp = serial.Serial()
@@ -125,7 +131,11 @@ def main():
 
     ultimo_tempo_envio = time.time()
     movimento_liberado = False
-    ir_para_home = False  
+    ir_para_home = False
+    home_cancelado = False
+    ultimo_comando_home = None
+    quadros_direita = quadros_base = 0
+    tocou_direita = tocou_base = False
     
     memoria_pos_3d = None
     ultimo_tempo_visto = 0
@@ -177,8 +187,10 @@ def main():
         pos_3d_eixo = None
         pos_3d_posicao = None
         posicao_detectada_neste_frame = False
+        eixo_detectado_neste_frame = False
 
         if ids is not None and len(ids) > 0:
+            aruco.drawDetectedMarkers(frame, corners, ids)
             ids_flat = ids.flatten()
 
             for marker_corners, marker_id in zip(corners, ids_flat):
@@ -187,6 +199,7 @@ def main():
                     tamanho_atual_mm = 42.0  
                     # O marcador do eixo é a peça móvel; o ID_POSICAO é o setpoint.
                     limites_ativos = detectar_limites_marcador(marker_corners)
+                    eixo_detectado_neste_frame = True
                 elif marker_id == ID_POSICAO:
                     tamanho_atual_mm = 32.0 
                 else:
@@ -266,7 +279,9 @@ def main():
             ultimo_tempo_pid = tempo_atual_pid
             if dt <= 0: dt = 0.001 
 
-            if not movimento_liberado or dist_mm <= TOLERANCIA_MM:
+            if ir_para_home:
+                erro_anterior_x, erro_anterior_y = dx_mm, dy_mm
+            elif not movimento_liberado or dist_mm <= TOLERANCIA_MM:
                 integral_x = 0.0; integral_y = 0.0
                 frequencia_x = 0.0; frequencia_y = 0.0
             else:
@@ -302,6 +317,27 @@ def main():
                 desenhar_circulo_tracejado(
                     frame, target_pos_2d, raio_tolerancia_px, (255, 200, 0))
 
+        executando_home = ir_para_home
+        if executando_home:
+            _, direita, _, base = limites_ativos
+            interrompido = home_cancelado or not eixo_detectado_neste_frame
+            if not interrompido:
+                quadros_direita = quadros_direita + 1 if direita else 0
+                quadros_base = quadros_base + 1 if base else 0
+                tocou_direita = tocou_direita or direita
+                tocou_base = tocou_base or base
+
+            confirmado = min(quadros_direita, quadros_base) >= QUADROS_CONFIRMACAO_HOME
+            if interrompido or confirmado:
+                frequencia_x = frequencia_y = 0.0
+                ir_para_home = False
+                movimento_liberado = False
+            else:
+                velocidade_x = FREQUENCIA_AJUSTE_HOME_HZ if tocou_direita else FREQUENCIA_HOME_HZ
+                velocidade_y = FREQUENCIA_AJUSTE_HOME_HZ if tocou_base else FREQUENCIA_HOME_HZ
+                frequencia_x = 0.0 if direita else velocidade_x
+                frequencia_y = 0.0 if base else velocidade_y
+
         frequencia_x, frequencia_y, bloqueios = aplicar_limites(
             frequencia_x, frequencia_y, limites_ativos)
         if bloqueios[0]:
@@ -315,15 +351,23 @@ def main():
                             zip(bloqueios, bloqueios_anteriores))
         if novo_bloqueio and not medicao_valida:
             frequencia_x = frequencia_y = 0.0
-        if serial_conectada and deve_enviar_comando(
+        comando_home = (frequencia_x, frequencia_y)
+        if executando_home:
+            enviar = (not ir_para_home or comando_home != ultimo_comando_home
+                      or tempo_atual - ultimo_tempo_envio >= TAXA_ENVIO_SEGUNDOS)
+        else:
+            enviar = deve_enviar_comando(
                 medicao_valida, bloqueios, bloqueios_anteriores,
-                tempo_atual, ultimo_tempo_envio):
+                tempo_atual, ultimo_tempo_envio)
+        if serial_conectada and enviar:
             comando_formatado = f"{frequencia_x:.1f},{frequencia_y:.1f}\n"
             try:
                 esp.write(comando_formatado.encode('utf-8'))
                 esp.flush()
             except Exception: pass
             ultimo_tempo_envio = tempo_atual
+            if executando_home:
+                ultimo_comando_home = comando_home
         bloqueios_anteriores = bloqueios
 
         historico_erro_x.append(dx_mm)
@@ -338,19 +382,59 @@ def main():
         tela = painel.render(frame, {
             "serial": serial_conectada,
             "armed": movimento_liberado,
+            "home": ir_para_home,
             "measured": medicao_valida,
             "dx": dx_mm, "dy": dy_mm, "dist": dist_mm,
             "limits": (X_MIN_PX, X_MAX_PX, Y_MIN_PX, Y_MAX_PX),
             "limit_hits": limites_ativos,
         }, (historico_erro_x, historico_erro_y, historico_vel_x, historico_vel_y))
         cv2.imshow(janela, tela)
-        key = cv2.waitKey(1) & 0xFF
+        key = cv2.waitKeyEx(1)
         clique_armar, clique_tara = painel.take_clicks()
-        if key == ord('q'): 
+        if not janela_aberta(janela) or key in (ord('q'), ord('Q')):
             break
+        elif atalho_janela(janela, key):
+            continue
+        elif key in (ord('b'), ord('B')) and not ir_para_home and not movimento_liberado:
+            if serial_conectada:
+                try:
+                    esp.write(b"0.0,0.0\n")
+                    esp.flush()
+                except OSError:
+                    pass
+            if executar_analise(janela, painel):
+                break
+            painel.take_clicks()
+            ultimo_tempo_pid = time.time()
+        elif key in (ord('i'), ord('I')) and not ir_para_home:
+            movimento_liberado = False
+            frequencia_x = frequencia_y = 0.0
+            integral_x = integral_y = 0.0
+            if executar_identificacao(
+                    cap, esp if serial_conectada else None, painel, janela,
+                    detect_markers, ID_EIXO, ID_POSICAO, (X_MIN_PX, X_MAX_PX, Y_MIN_PX, Y_MAX_PX),
+                    detectar_limites_marcador, aplicar_limites, TAXA_ENVIO_SEGUNDOS):
+                break
+            primeiro_tempo_apos_ensaio = time.time()
+            ultimo_tempo_pid = primeiro_tempo_apos_ensaio
+            ultimo_tempo_envio = primeiro_tempo_apos_ensaio
+            primeira_leitura_filtro = True
+        elif key in (ord('h'), ord('H')) and not ir_para_home:
+            if serial_conectada and eixo_detectado_neste_frame:
+                ir_para_home = True
+                home_cancelado = False
+                ultimo_comando_home = None
+                quadros_direita = quadros_base = 0
+                tocou_direita = tocou_base = False
+                integral_x = integral_y = 0.0
+            else:
+                print("Home requer serial ativa e marcador do eixo visivel.")
         elif key == ord(' ') or clique_armar:
-            movimento_liberado = not movimento_liberado 
-        elif key == ord('c') or clique_tara:
+            if ir_para_home:
+                home_cancelado = True
+            else:
+                movimento_liberado = not movimento_liberado
+        elif (key == ord('c') or clique_tara) and not ir_para_home:
             if pos_3d_eixo is not None and posicao_detectada_neste_frame:
                 tara_x_mm, tara_y_mm = calcular_erro_mm(
                     ponto_pos_px, ponto_eixo_px, pos_3d_eixo[2], 0.0, 0.0)
@@ -364,7 +448,13 @@ def main():
             else:
                 print("Tara ignorada: os dois marcadores precisam estar visíveis.")
 
-    if serial_conectada: esp.close()
+    if serial_conectada:
+        try:
+            esp.write(b"0.0,0.0\n")
+            esp.flush()
+        except OSError:
+            pass
+        esp.close()
     cap.release(); cv2.destroyAllWindows()
 
 if __name__ == "__main__":

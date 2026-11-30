@@ -28,6 +28,36 @@ def screen_size():
         return 1280, 720
 
 
+def janela_aberta(janela):
+    try:
+        return cv2.getWindowProperty(janela, cv2.WND_PROP_VISIBLE) > 0
+    except cv2.error:
+        return False
+
+
+def atalho_janela(janela, tecla):
+    if tecla in (0x7A0000, 0x0100003A):  # F11, Win32 e Qt
+        atual = cv2.getWindowProperty(janela, cv2.WND_PROP_FULLSCREEN)
+        novo = cv2.WINDOW_NORMAL if atual == cv2.WINDOW_FULLSCREEN else cv2.WINDOW_FULLSCREEN
+        cv2.setWindowProperty(janela, cv2.WND_PROP_FULLSCREEN, novo)
+        return True
+    if tecla in (ord("m"), ord("M")):
+        try:
+            user32 = ctypes.windll.user32
+            localizar = user32.FindWindowW
+            localizar.argtypes = (ctypes.c_wchar_p, ctypes.c_wchar_p)
+            localizar.restype = ctypes.c_void_p
+            hwnd = localizar(None, janela)
+            if hwnd:
+                mostrar = user32.ShowWindow
+                mostrar.argtypes = (ctypes.c_void_p, ctypes.c_int)
+                mostrar(hwnd, 6)  # SW_MINIMIZE
+        except AttributeError:
+            pass
+        return True
+    return False
+
+
 def label(img, value, x, y, scale=0.55, color=TEXT, thickness=1):
     cv2.putText(img, str(value), (int(x), int(y)), cv2.FONT_HERSHEY_SIMPLEX,
                 scale, color, thickness, cv2.LINE_AA)
@@ -197,7 +227,9 @@ class Painel:
         footer_y = h - footer + 12
         state_color = RED if state["armed"] else GREEN
         cv2.circle(canvas, (margin + 8, footer_y + 16), 7, state_color, -1, cv2.LINE_AA)
-        label(canvas, "MOTORES ARMADOS" if state["armed"] else "MOTORES TRAVADOS",
+        motor_status = "INDO PARA HOME" if state["home"] else (
+            "MOTORES ARMADOS" if state["armed"] else "MOTORES TRAVADOS")
+        label(canvas, motor_status,
               margin + 24, footer_y + 22, 0.58, TEXT, 2)
         if state["measured"]:
             label(canvas, f"X  {state['dx']:+.1f} mm", margin + 270, footer_y + 22, 0.62, ORANGE, 2)
@@ -206,5 +238,7 @@ class Painel:
                   footer_y + 22, 0.62, TEXT, 2)
         else:
             label(canvas, "Aguardando marcadores", margin + 270, footer_y + 22, 0.58, MUTED)
-        label(canvas, "ESPACO armar  |  C tara  |  Q sair", w - 335, h - 10, 0.44, MUTED)
+        label(canvas, "ESPACO armar  |  H home  |  C tara  |  I identificacao  |  B analise", margin, h - 10, 0.44, MUTED)
+        label(canvas, "M minimizar  |  F11 tela cheia  |  Q fechar",
+              w - margin - 310, h - 10, 0.44, MUTED)
         return canvas
