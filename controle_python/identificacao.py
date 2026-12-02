@@ -174,7 +174,7 @@ def executar_identificacao(cap, esp, painel, janela, detectar, id_eixo, id_refer
                 elif tecla in (0x280000, 0x01000015, ord("a"), ord("A"), ord("[")):
                     duracao = max(0.2, round(duracao - 0.1, 1))
                 elif tecla in (0x260000, 0x01000013, ord("e"), ord("E"), ord("]"), ord("}")):
-                    duracao = min(1.5, round(duracao + 0.1, 1))
+                    duracao = min(15.0, round(duracao + 0.1, 1))
                 elif tecla in (10, 13, ord("r"), ord("R")):
                     ruido = tecla in (ord("r"), ord("R"))
                     if not ruido and not serial_ok:
