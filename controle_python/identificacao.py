@@ -266,3 +266,8 @@ def desenhar(painel, frame, margens, grade, centro, trajeto, amostras,
           w - 325, h - 25, 0.44, MUTED)
     return tela
 
+
+if __name__ == "__main__":
+    from teste_aruco import main
+
+    main()

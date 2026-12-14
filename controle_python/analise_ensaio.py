@@ -5,6 +5,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from ensaio_ganhos import PASTA_GANHOS
 from painel import atalho_janela, janela_aberta
 
 
@@ -29,6 +30,46 @@ class Ensaio:
 
 
 @dataclass
+class EnsaioMalhaFechada:
+    caminho: Path
+    quadros: np.ndarray
+    comandos: np.ndarray
+    referencia: tuple
+    ganhos: tuple
+    resultado: str
+
+
+def ler_malha_fechada(caminho, leitor):
+    colunas = {"evento", "t_s", "x_mm", "y_mm", "ref_x_mm", "ref_y_mm",
+               "erro_x_mm", "erro_y_mm", "freq_x_hz", "freq_y_hz",
+               "kp", "ki", "kd", "resultado"}
+    if not colunas.issubset(leitor.fieldnames or []):
+        raise ValueError("CSV de malha fechada incompleto.")
+    quadros, comandos = [], []
+    referencia, ganhos, resultado = (), (), ""
+    for linha in leitor:
+        t = float(linha["t_s"])
+        if not np.isfinite(t):
+            raise ValueError("CSV com tempo invalido.")
+        if not referencia:
+            referencia = (float(linha["ref_x_mm"]), float(linha["ref_y_mm"]))
+            ganhos = tuple(float(linha[k]) for k in ("kp", "ki", "kd"))
+            resultado = linha["resultado"]
+        if linha["evento"] == "quadro":
+            quadros.append((t, *(float(linha[k]) if linha[k] else np.nan
+                                  for k in ("x_mm", "y_mm", "erro_x_mm", "erro_y_mm"))))
+        elif linha["evento"] == "serial":
+            comandos.append((t, float(linha["freq_x_hz"]), float(linha["freq_y_hz"])))
+    if not referencia:
+        raise ValueError("CSV de malha fechada sem registros.")
+    return EnsaioMalhaFechada(
+        caminho, np.asarray(sorted(quadros, key=lambda r: r[0])).reshape(-1, 5),
+        np.asarray(sorted(comandos, key=lambda r: r[0])).reshape(-1, 3),
+        referencia, ganhos, resultado,
+    )
+
+
+@dataclass
 class Modelo:
     eixo: str
     ganho: float
@@ -46,6 +87,8 @@ def ler_ensaio(caminho):
     quadros, serial = [], []
     with caminho.open(encoding="utf-8-sig", newline="") as arquivo:
         leitor = csv.DictReader(arquivo)
+        if "ref_x_mm" in (leitor.fieldnames or []):
+            return ler_malha_fechada(caminho, leitor)
         colunas = {"evento", "t_s", "x_px", "y_px", "valido", "freq_x_hz",
                    "freq_y_hz", "eixo", "resultado"}
         if not colunas.issubset(leitor.fieldnames or []):
@@ -241,15 +284,43 @@ def figura_marcadores(ensaio, tamanho):
     return fig
 
 
-def selecionar_csv():
+def figura_malha_fechada(ensaio, tamanho):
+    from matplotlib.figure import Figure
+
+    fig = Figure(figsize=tamanho, dpi=140, layout="constrained")
+    pos, erro, cmd = fig.subplots(3, 1, sharex=True)
+    kp, ki, kd = ensaio.ganhos
+    fig.suptitle(f"{ensaio.caminho.name} | {ensaio.resultado} | "
+                 f"Kp={kp:g}  Ki={ki:g}  Kd={kd:g}", fontsize=11)
+    quadros, comandos = ensaio.quadros, ensaio.comandos
+    fim = max(quadros[-1, 0] if len(quadros) else 0,
+              comandos[-1, 0] if len(comandos) else 0, 0.1)
+    for i, (eixo, cor) in enumerate(zip("XY", ("#166ab3", "#aa4d13"))):
+        pos.plot([0, fim], [ensaio.referencia[i]] * 2, "--", color=cor, label=f"Referencia {eixo}")
+        if len(quadros):
+            pos.plot(quadros[:, 0], quadros[:, i + 1], color=cor, label=f"{eixo} medido")
+        if ensaio.referencia[i] != 0 and len(quadros):
+            erro.plot(quadros[:, 0], quadros[:, i + 3], color=cor, label=f"{eixo} filtrado")
+        if len(comandos):
+            cmd.step(comandos[:, 0], comandos[:, i + 1], where="post", color=cor, label=eixo)
+    for ax, titulo in zip((pos, erro, cmd), ("Posicao (mm)", "Erro PID (mm)", "Comando (Hz)")):
+        ax.set_ylabel(titulo)
+        ax.grid(alpha=.25)
+        if ax.get_legend_handles_labels()[0]:
+            ax.legend(loc="best", fontsize=8)
+    cmd.set_xlabel("Tempo desde o inicio do degrau (s)")
+    return fig
+
+
+def selecionar_csv(pasta):
     from tkinter import Tk, filedialog
     raiz = Tk()
     try:
         raiz.withdraw()
         raiz.attributes("-topmost", True)
         return filedialog.askopenfilename(parent=raiz,
-            initialdir=PASTA_ENSAIOS if PASTA_ENSAIOS.is_dir() else PASTA_ENSAIOS.parent,
-            filetypes=[("Ensaios CSV", "*.csv")], title="Abrir ensaio de identificacao")
+            initialdir=pasta if pasta.is_dir() else pasta.parent,
+            filetypes=[("Ensaios CSV", "*.csv")], title="Abrir CSV de ensaio")
     finally:
         raiz.destroy()
 
@@ -267,15 +338,21 @@ def executar_analise(janela, painel):
             return False
         if tecla in (ord("q"), ord("Q")) or not janela_aberta(janela):
             return True
-        if tecla in (ord("o"), ord("O"), ord("v"), ord("V")):
+        if tecla in (ord("o"), ord("O"), ord("f"), ord("F"), ord("v"), ord("V")):
             validacao = tecla in (ord("v"), ord("V"))
             try:
                 if validacao and ensaio is None:
                     raise ValueError("Abra primeiro o ensaio a validar.")
-                caminho = selecionar_csv()
+                if validacao and isinstance(ensaio, EnsaioMalhaFechada):
+                    raise ValueError("A validacao de modelo usa ensaios em malha aberta.")
+                pasta = PASTA_GANHOS if tecla in (ord("f"), ord("F")) else PASTA_ENSAIOS
+                caminho = selecionar_csv(pasta)
                 if caminho:
                     outro = ler_ensaio(caminho)
-                    ajuste = estimar(outro)
+                    fechada = isinstance(outro, EnsaioMalhaFechada)
+                    if validacao and fechada:
+                        raise ValueError("Selecione um ensaio em malha aberta para validar.")
+                    ajuste = None if fechada else estimar(outro)
                     if validacao:
                         if outro.caminho.resolve() == ensaio.caminho.resolve():
                             raise ValueError("Escolha um CSV diferente para validar.")
@@ -291,7 +368,7 @@ def executar_analise(janela, painel):
             except (OSError, ValueError, TypeError, csv.Error, ImportError, RuntimeError) as exc:
                 erro = str(exc)
             tela = None
-        if tecla in (ord("d"), ord("D")) and ensaio is not None:
+        if tecla in (ord("d"), ord("D")) and isinstance(ensaio, Ensaio):
             marcadores = not marcadores
             erro = ""
             tela = None
@@ -302,14 +379,17 @@ def executar_analise(janela, painel):
                 try:
                     from matplotlib.backends.backend_agg import FigureCanvasAgg
                     tamanho = ((w - 24) / 140, (h - 80) / 140)
-                    if marcadores:
-                        try:
-                            fig = figura_marcadores(ensaio, tamanho)
-                        except ValueError as exc:
-                            erro = str(exc)
-                            marcadores = False
-                    if not marcadores:
-                        fig = criar_figura(ensaio, modelo, referencia, tamanho)
+                    if isinstance(ensaio, EnsaioMalhaFechada):
+                        fig = figura_malha_fechada(ensaio, tamanho)
+                    else:
+                        if marcadores:
+                            try:
+                                fig = figura_marcadores(ensaio, tamanho)
+                            except ValueError as exc:
+                                erro = str(exc)
+                                marcadores = False
+                        if not marcadores:
+                            fig = criar_figura(ensaio, modelo, referencia, tamanho)
                     canvas = FigureCanvasAgg(fig)
                     canvas.draw()
                     grafico = cv2.cvtColor(np.asarray(canvas.buffer_rgba()), cv2.COLOR_RGBA2BGR)
@@ -318,10 +398,10 @@ def executar_analise(janela, painel):
                 except ImportError:
                     erro = "Instale matplotlib para exibir as curvas."
             aviso = erro or ("Sem modelo estimavel para este registro."
-                             if ensaio is not None and modelo is None and not marcadores else "")
+                             if isinstance(ensaio, Ensaio) and modelo is None and not marcadores else "")
             if aviso:
                 label(tela, aviso, 18, h - 43, .53, TEXT)
-            label(tela, "O abrir CSV  |  D marcadores/modelo  |  V validar  |  ESC voltar  |  F11 tela cheia  |  M minimizar  |  Q fechar",
+            label(tela, "O abrir CSV  |  F testes de ganhos  |  D marcadores  |  V validar  |  ESC voltar  |  F11 tela cheia  |  M minimizar  |  Q fechar",
                   18, h - 16, .46, MUTED)
         cv2.imshow(janela, tela)
         tecla = cv2.waitKeyEx(1)

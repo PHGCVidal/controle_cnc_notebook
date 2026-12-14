@@ -6,6 +6,7 @@ import time
 from painel import Painel, atalho_janela, janela_aberta, screen_size
 from identificacao import executar_identificacao
 from analise_ensaio import executar_analise
+from ensaio_ganhos import EnsaioGanhos
 
 
 ID_EIXO = 1
@@ -169,13 +170,19 @@ def main():
     ALFA_FILTRO = 0.3 
     primeira_leitura_filtro = True
 
+    ensaio = EnsaioGanhos()
+    cancelou_ensaio = False
+    falhou_serial = False
     while True:
         ok, frame = cap.read()
+        instante_quadro = time.monotonic()
         if not ok: break
 
         kp = painel.gains["Kp"] / 100.0
         ki = painel.gains["Ki"] / 100.0
         kd = painel.gains["Kd"] / 100.0
+        if ensaio.ativo:
+            kp, ki, kd = ensaio.ganhos
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         corners, ids, rejected = detect_markers(gray)
@@ -250,12 +257,24 @@ def main():
 
         medicao_valida = (ponto_eixo_px is not None and ponto_pos_px is not None
                           and pos_3d_eixo is not None)
+        if ensaio.ativo:
+            medicao_valida = ponto_eixo_px is not None and pos_3d_eixo[2] > 0
         if medicao_valida:
             
             # 1. Posição Bruta vista pela câmera
-            dx_bruto, dy_bruto = calcular_erro_mm(
-                ponto_pos_px, ponto_eixo_px, pos_3d_eixo[2],
-                tara_x_mm, tara_y_mm)
+            if ensaio.ativo:
+                deslocamento = tuple(-valor for valor in calcular_erro_mm(
+                    ensaio.origem, ponto_eixo_px, pos_3d_eixo[2], 0.0, 0.0))
+                dx_bruto, dy_bruto = (alvo - atual for alvo, atual in
+                                      zip(ensaio.referencia, deslocamento))
+                if ensaio.eixo == 0:
+                    dy_bruto = 0.0
+                else:
+                    dx_bruto = 0.0
+            else:
+                dx_bruto, dy_bruto = calcular_erro_mm(
+                    ponto_pos_px, ponto_eixo_px, pos_3d_eixo[2],
+                    tara_x_mm, tara_y_mm)
 
             # 2. Aplicação do Filtro Exponencial (EMA)
             if primeira_leitura_filtro:
@@ -279,9 +298,10 @@ def main():
             ultimo_tempo_pid = tempo_atual_pid
             if dt <= 0: dt = 0.001 
 
+            tolerancia_mm = ensaio.tolerancia_mm if ensaio.ativo else TOLERANCIA_MM
             if ir_para_home:
                 erro_anterior_x, erro_anterior_y = dx_mm, dy_mm
-            elif not movimento_liberado or dist_mm <= TOLERANCIA_MM:
+            elif not movimento_liberado or dist_mm <= tolerancia_mm:
                 integral_x = 0.0; integral_y = 0.0
                 frequencia_x = 0.0; frequencia_y = 0.0
             else:
@@ -340,6 +360,22 @@ def main():
 
         frequencia_x, frequencia_y, bloqueios = aplicar_limites(
             frequencia_x, frequencia_y, limites_ativos)
+        fim_ensaio = None
+        if ensaio.ativo:
+            ensaio.registrar("quadro", instante_quadro,
+                             deslocamento if medicao_valida else ("", ""),
+                             (dx_mm, dy_mm) if medicao_valida else ("", ""))
+            if cancelou_ensaio:
+                fim_ensaio = "cancelado"
+            elif not medicao_valida:
+                fim_ensaio = "marcador_perdido"
+            elif any(bloqueios):
+                fim_ensaio = "limite"
+            elif instante_quadro - ensaio.inicio >= 40.0:
+                fim_ensaio = "concluido"
+            if fim_ensaio:
+                frequencia_x = frequencia_y = 0.0
+                movimento_liberado = False
         if bloqueios[0]:
             integral_x = 0.0
             erro_anterior_x = dx_mm
@@ -359,15 +395,32 @@ def main():
             enviar = deve_enviar_comando(
                 medicao_valida, bloqueios, bloqueios_anteriores,
                 tempo_atual, ultimo_tempo_envio)
-        if serial_conectada and enviar:
+        if ensaio.ativo and ensaio.comando != (0.0, 0.0) and frequencia_x == frequencia_y == 0:
+            enviar = True
+        if serial_conectada and (enviar or fim_ensaio):
             comando_formatado = f"{frequencia_x:.1f},{frequencia_y:.1f}\n"
             try:
-                esp.write(comando_formatado.encode('utf-8'))
+                inicio_envio = time.monotonic()
+                pacote = comando_formatado.encode('utf-8')
+                if esp.write(pacote) != len(pacote):
+                    raise OSError("Envio serial incompleto")
+                if ensaio.ativo:
+                    ensaio.comando = tuple(map(float, comando_formatado.strip().split(",")))
+                    ensaio.registrar("serial", inicio_envio)
                 esp.flush()
-            except Exception: pass
+            except OSError:
+                if ensaio.ativo:
+                    falhou_serial = True
+                    fim_ensaio = "falha_serial"
+                    movimento_liberado = False
+                    frequencia_x = frequencia_y = 0.0
             ultimo_tempo_envio = tempo_atual
             if executando_home:
                 ultimo_comando_home = comando_home
+        if fim_ensaio:
+            ensaio.concluir(fim_ensaio)
+            integral_x = integral_y = 0.0
+            primeira_leitura_filtro = True
         bloqueios_anteriores = bloqueios
 
         historico_erro_x.append(dx_mm)
@@ -383,6 +436,16 @@ def main():
             "serial": serial_conectada,
             "armed": movimento_liberado,
             "home": ir_para_home,
+            "pasta_csv_ganhos": ensaio.pasta_csv,
+            "teste_ganhos": (
+                f"TESTE {'XY'[ensaio.eixo]} {ensaio.degrau:+.1f} mm | "
+                f"Faixa +/-{ensaio.tolerancia_mm:.2f} mm | "
+                f"{instante_quadro - ensaio.inicio:.1f}/20 s | ESC ou ESPACO cancela"
+                if ensaio.ativo else
+                f"TESTE {'XY'[ensaio.eixo]} {ensaio.degrau:+.1f} mm | +/-{ensaio.tolerancia_mm:.2f} mm | X/Y eixo | "
+                "D sentido | setas distancia | ENTER inicia | ESC sai"
+                if ensaio.configurando else ensaio.mensagem
+            ),
             "measured": medicao_valida,
             "dx": dx_mm, "dy": dy_mm, "dist": dist_mm,
             "limits": (X_MIN_PX, X_MAX_PX, Y_MIN_PX, Y_MAX_PX),
@@ -395,6 +458,42 @@ def main():
             break
         elif atalho_janela(janela, key):
             continue
+        elif painel.tecla_edicao_ganho(key):
+            continue
+        elif ensaio.ativo:
+            if key in (27, ord(' '), ord('t'), ord('T')) or clique_armar:
+                cancelou_ensaio = True
+        elif ensaio.configurando:
+            if key in (27, ord('t'), ord('T')):
+                ensaio.configurando = False
+            elif key in (ord('x'), ord('X'), ord('y'), ord('Y')):
+                ensaio.eixo = int(key in (ord('y'), ord('Y')))
+            elif key in (ord('d'), ord('D')):
+                ensaio.degrau *= -1
+            elif key in (0x260000, 0x01000013, 0x280000, 0x01000015):
+                subir = key in (0x260000, 0x01000013)
+                magnitude = min(150.0, max(2.0, abs(ensaio.degrau) + (0.5 if subir else -0.5)))
+                ensaio.degrau = math.copysign(magnitude, ensaio.degrau)
+            elif key in (10, 13):
+                _, _, impedido = aplicar_limites(*ensaio.referencia, limites_ativos)
+                if (serial_conectada and not falhou_serial and ponto_eixo_px is not None
+                        and pos_3d_eixo[2] > 0 and not any(impedido)):
+                    agora = time.monotonic()
+                    ensaio.iniciar(ponto_eixo_px, agora, (kp, ki, kd))
+                    ensaio.registrar("referencia", agora, (0.0, 0.0), ensaio.referencia)
+                    movimento_liberado = True
+                    cancelou_ensaio = False
+                    integral_x = integral_y = 0.0
+                    erro_anterior_x, erro_anterior_y = ensaio.referencia
+                    primeira_leitura_filtro = True
+                    ultimo_tempo_envio = 0.0
+                else:
+                    print("Teste requer serial ativa, ArUco do eixo visivel e margem livre.")
+        elif key in (ord('t'), ord('T')) and not ir_para_home and not movimento_liberado:
+            ensaio.configurando = True
+            ensaio.degrau = -abs(ensaio.degrau)
+            ensaio.mensagem = ""
+            ensaio.pasta_csv = None
         elif key in (ord('b'), ord('B')) and not ir_para_home and not movimento_liberado:
             if serial_conectada:
                 try:
@@ -452,9 +551,14 @@ def main():
         try:
             esp.write(b"0.0,0.0\n")
             esp.flush()
+            if ensaio.ativo:
+                ensaio.comando = (0.0, 0.0)
+                ensaio.registrar("serial", time.monotonic())
         except OSError:
             pass
         esp.close()
+    if ensaio.ativo:
+        ensaio.concluir("interrompido")
     cap.release(); cv2.destroyAllWindows()
 
 if __name__ == "__main__":

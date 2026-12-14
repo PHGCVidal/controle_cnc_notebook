@@ -1,10 +1,16 @@
 """Painel único em OpenCV; não contém lógica de controle dos motores."""
 
 import ctypes
+import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import cv2
 import numpy as np
 
+
+ARQUIVO_GANHOS = Path(__file__).resolve().with_name("ganhos_pid.json")
 
 BG = (20, 23, 28)
 CARD = (31, 35, 42)
@@ -78,7 +84,15 @@ class Painel:
         self.width, self.height = width, height
         self.gains = {"Kp": 10, "Ki": 0, "Kd": 5}
         self.maximum = {"Kp": 500, "Ki": 200, "Kd": 200}
+        self.carregar_ganhos()
         self.slider_rects = {}
+        self.campos_ganho = {}
+        self.edicao_ganho = None
+        self.texto_ganho = ""
+        self.substituir_texto = False
+        self.erro_ganho = False
+        self.permite_edicao = False
+        self.link_pasta_csv = None
         self.button_rects = {}
         self.dragging = None
         self.arm_click = False
@@ -86,6 +100,27 @@ class Painel:
 
     def mouse(self, event, x, y, flags, userdata):
         if event == cv2.EVENT_LBUTTONDOWN:
+            for nome, (rx, ry, rw, rh) in self.campos_ganho.items():
+                if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                    if not self.permite_edicao:
+                        return
+                    if self.edicao_ganho != nome and not self.confirmar_edicao():
+                        return
+                    self.edicao_ganho = nome
+                    self.texto_ganho = f"{self.gains[nome] / 100:.4f}"
+                    self.substituir_texto = True
+                    self.erro_ganho = False
+                    return
+            if not self.confirmar_edicao():
+                return
+            if self.link_pasta_csv is not None:
+                pasta, (rx, ry, rw, rh) = self.link_pasta_csv
+                if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                    try:
+                        os.startfile(pasta)
+                    except OSError as erro:
+                        print(f"Falha ao abrir a pasta dos ensaios: {erro}")
+                    return
             for name, rect in self.slider_rects.items():
                 rx, ry, rw, rh = rect
                 if rx <= x <= rx + rw and ry - 14 <= y <= ry + rh + 14:
@@ -102,13 +137,92 @@ class Painel:
                     return
         elif event == cv2.EVENT_MOUSEMOVE and self.dragging is not None:
             self._set_slider(self.dragging, x)
-        elif event == cv2.EVENT_LBUTTONUP:
+        elif event == cv2.EVENT_LBUTTONUP and self.dragging is not None:
             self.dragging = None
+            self.salvar_ganhos()
 
     def _set_slider(self, name, x):
         left, _, width, _ = self.slider_rects[name]
         fraction = max(0.0, min(1.0, (x - left) / width))
         self.gains[name] = round(fraction * self.maximum[name])
+
+    def valor_edicao(self):
+        try:
+            valor = float(self.texto_ganho.replace(",", "."))
+        except ValueError:
+            return None
+        if 0 <= valor <= self.maximum[self.edicao_ganho] / 100:
+            return round(valor, 4) * 100
+        return None
+
+    def confirmar_edicao(self):
+        if self.edicao_ganho is None:
+            return True
+        valor = self.valor_edicao()
+        if valor is None:
+            self.erro_ganho = True
+            return False
+        self.gains[self.edicao_ganho] = valor
+        self.edicao_ganho = None
+        self.salvar_ganhos()
+        return True
+
+    def tecla_edicao_ganho(self, tecla):
+        if self.edicao_ganho is None:
+            return False
+        if tecla in (10, 13):
+            self.confirmar_edicao()
+        elif tecla == 27:
+            self.edicao_ganho = None
+        elif tecla == 1:  # Ctrl+A
+            self.substituir_texto = True
+        elif tecla == 8:
+            self.texto_ganho = "" if self.substituir_texto else self.texto_ganho[:-1]
+            self.substituir_texto = self.erro_ganho = False
+        elif tecla in map(ord, "0123456789.,"):
+            texto = "" if self.substituir_texto else self.texto_ganho
+            if len(texto) < 6 and (chr(tecla).isdigit() or not any(c in texto for c in ".,")):
+                self.texto_ganho = texto + chr(tecla)
+                self.substituir_texto = self.erro_ganho = False
+        return True
+
+    def definir_ganhos(self, texto):
+        try:
+            kp, ki, kd = (float(valor.replace(",", ".")) for valor in texto.split())
+        except ValueError:
+            raise ValueError("Informe tres numeros separados por espacos.") from None
+        ganhos = {"Kp": kp, "Ki": ki, "Kd": kd}
+        if any(not 0 <= valor <= self.maximum[nome] / 100 for nome, valor in ganhos.items()):
+            raise ValueError("Use Kp entre 0 e 5 e Ki/Kd entre 0 e 2.")
+        self.gains.update({nome: round(valor, 4) * 100 for nome, valor in ganhos.items()})
+
+    def carregar_ganhos(self):
+        try:
+            dados = json.loads(ARQUIVO_GANHOS.read_text(encoding="utf-8"))
+            self.definir_ganhos(" ".join(str(dados[nome]) for nome in ("Kp", "Ki", "Kd")))
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, TypeError, KeyError) as erro:
+            print(f"Falha ao carregar os ganhos do PID: {erro}")
+
+    def salvar_ganhos(self):
+        temporario = None
+        try:
+            dados = {nome: round(valor / 100, 4) for nome, valor in self.gains.items()}
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=ARQUIVO_GANHOS.parent,
+                                    prefix=".ganhos_pid-", suffix=".tmp", delete=False) as arquivo:
+                temporario = Path(arquivo.name)
+                json.dump(dados, arquivo, indent=2)
+                arquivo.write("\n")
+            temporario.replace(ARQUIVO_GANHOS)
+        except OSError as erro:
+            print(f"Falha ao salvar os ganhos do PID: {erro}")
+        finally:
+            if temporario is not None:
+                try:
+                    temporario.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def take_clicks(self):
         arm, tare = self.arm_click, self.tare_click
@@ -199,14 +313,27 @@ class Painel:
         first_y = controls_y + 59
         row_gap = max(39, min(54, (controls_h - 135) // 3))
         self.slider_rects.clear()
+        self.campos_ganho.clear()
+        self.permite_edicao = not (state["armed"] or state["home"])
+        if not self.permite_edicao:
+            self.edicao_ganho = None
         for index, name in enumerate(("Kp", "Ki", "Kd")):
             yy = first_y + index * row_gap
             label(canvas, name, inner_x, yy, 0.53, MUTED)
-            label(canvas, f"{self.gains[name] / 100:.2f}", inner_x + inner_w - 50,
-                  yy, 0.55, TEXT, 2)
+            campo = (inner_x + inner_w - 88, yy - 18, 88, 24)
+            self.campos_ganho[name] = campo
+            editando = self.edicao_ganho == name
+            cor = RED if editando and self.erro_ganho else CYAN if editando else BORDER
+            box(canvas, campo, cor, 5)
+            texto = self.texto_ganho if editando else f"{self.gains[name] / 100:.4f}"
+            label(canvas, texto + ("|" if editando and not self.substituir_texto else ""),
+                  campo[0] + 8, yy, 0.55, BG if editando else TEXT, 2)
+            valor = self.valor_edicao() if editando else None
+            if valor is None:
+                valor = self.gains[name]
             track_y = yy + 12
             cv2.line(canvas, (inner_x, track_y), (inner_x + inner_w, track_y), BORDER, 5, cv2.LINE_AA)
-            knob_x = inner_x + round(inner_w * self.gains[name] / self.maximum[name])
+            knob_x = inner_x + round(inner_w * valor / self.maximum[name])
             cv2.line(canvas, (inner_x, track_y), (knob_x, track_y), CYAN, 5, cv2.LINE_AA)
             cv2.circle(canvas, (knob_x, track_y), 8, TEXT, -1, cv2.LINE_AA)
             self.slider_rects[name] = (inner_x, track_y - 5, inner_w, 10)
@@ -238,7 +365,18 @@ class Painel:
                   footer_y + 22, 0.62, TEXT, 2)
         else:
             label(canvas, "Aguardando marcadores", margin + 270, footer_y + 22, 0.58, MUTED)
-        label(canvas, "ESPACO armar  |  H home  |  C tara  |  I identificacao  |  B analise", margin, h - 10, 0.44, MUTED)
+        self.link_pasta_csv = None
+        mensagem = state.get("teste_ganhos")
+        if mensagem:
+            label(canvas, mensagem, margin, h - 24, 0.47, CYAN)
+            pasta = state.get("pasta_csv_ganhos")
+            if pasta is not None:
+                largura, _ = cv2.getTextSize(mensagem, cv2.FONT_HERSHEY_SIMPLEX, 0.47, 1)[0]
+                link_x = margin + largura + 15
+                self.link_pasta_csv = (pasta, (link_x - 4, h - 40, 96, 22))
+                label(canvas, "Abrir pasta", link_x, h - 24, 0.47, TEXT, 1)
+                cv2.line(canvas, (link_x, h - 21), (link_x + 80, h - 21), CYAN, 1)
+        label(canvas, "ESPACO armar  |  H home  |  C tara  |  I identificacao  |  B analise  |  T teste de ganhos", margin, h - 10, 0.44, MUTED)
         label(canvas, "M minimizar  |  F11 tela cheia  |  Q fechar",
               w - margin - 310, h - 10, 0.44, MUTED)
         return canvas
