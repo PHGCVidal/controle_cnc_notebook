@@ -131,7 +131,7 @@ def executar_identificacao(cap, esp, painel, janela, detectar, id_eixo, id_refer
                     elif fase == "pulso" and agora >= prazo:
                         enviar((0, 0))
                         fase = "depois"
-                        prazo = ultimo_envio + 1.0
+                        prazo = ultimo_envio + 5.0
                     elif fase in ("ruido", "depois") and agora >= prazo:
                         finalizar("concluido")
                     elif fase == "pulso" and agora - ultimo_envio >= intervalo_envio:
@@ -168,13 +168,13 @@ def executar_identificacao(cap, esp, painel, janela, detectar, id_eixo, id_refer
                 elif tecla in (ord("d"), ord("D")):
                     sentido *= -1
                 elif tecla in (ord("+"), ord("=")):
-                    frequencia = min(500, frequencia + 50)
+                    frequencia = min(600, frequencia + 50)
                 elif tecla in (ord("-"), ord("_")):
                     frequencia = max(50, frequencia - 50)
                 elif tecla in (0x280000, 0x01000015, ord("a"), ord("A"), ord("[")):
                     duracao = max(0.2, round(duracao - 0.1, 1))
                 elif tecla in (0x260000, 0x01000013, ord("e"), ord("E"), ord("]"), ord("}")):
-                    duracao = min(15.0, round(duracao + 0.1, 1))
+                    duracao = min(50.0, round(duracao + 0.1, 1))
                 elif tecla in (10, 13, ord("r"), ord("R")):
                     ruido = tecla in (ord("r"), ord("R"))
                     if not ruido and not serial_ok:
@@ -190,7 +190,7 @@ def executar_identificacao(cap, esp, painel, janela, detectar, id_eixo, id_refer
                         tipo = "ruido" if ruido else "pulso"
                         fase = "ruido" if ruido else "antes"
                         inicio = time.monotonic()
-                        prazo = inicio + (5.0 if ruido else 1.0)
+                        prazo = inicio + (5.0 if ruido else 3.0)
                         gravacao = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
                         mensagem = ""
                         if not parar():

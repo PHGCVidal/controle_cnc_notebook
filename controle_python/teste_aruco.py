@@ -324,7 +324,7 @@ def main():
                 frequencia_x = saida_x_mm * MM_PARA_PASSOS
                 frequencia_y = saida_y_mm * MM_PARA_PASSOS
 
-                LIMITADOR_FREQ = 2500.0 
+                LIMITADOR_FREQ = 2000.0 if ensaio.ativo else 2500.0 
                 frequencia_x = max(min(frequencia_x, LIMITADOR_FREQ), -LIMITADOR_FREQ)
                 frequencia_y = max(min(frequencia_y, LIMITADOR_FREQ), -LIMITADOR_FREQ)
 

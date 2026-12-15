@@ -155,7 +155,7 @@ def estimar(ensaio):
     ruido = float(1.4826 * np.median(np.abs(y[antes])))
     limite_huber = max(0.15, 2.5 * ruido)
     passo = np.median(np.diff(t))
-    atraso_max = min(0.5, (tf - t0) / 2)
+    atraso_max = min(5.0, (tf - t0) / 2)
     melhor = None
     for atraso in np.linspace(0, atraso_max, min(201, max(2, int(np.ceil(atraso_max / max(passo / 4, 0.001))) + 1))):
         q = pulsos_acumulados(ensaio, eixo, t - atraso)

@@ -83,7 +83,7 @@ class Painel:
     def __init__(self, width, height):
         self.width, self.height = width, height
         self.gains = {"Kp": 10, "Ki": 0, "Kd": 5}
-        self.maximum = {"Kp": 500, "Ki": 200, "Kd": 200}
+        self.maximum = {"Kp": 2000, "Ki": 2000, "Kd": 2000}
         self.carregar_ganhos()
         self.slider_rects = {}
         self.campos_ganho = {}
@@ -193,7 +193,7 @@ class Painel:
             raise ValueError("Informe tres numeros separados por espacos.") from None
         ganhos = {"Kp": kp, "Ki": ki, "Kd": kd}
         if any(not 0 <= valor <= self.maximum[nome] / 100 for nome, valor in ganhos.items()):
-            raise ValueError("Use Kp entre 0 e 5 e Ki/Kd entre 0 e 2.")
+            raise ValueError("Use Kp entre 0 e 20 e Ki/Kd entre 0 e 2.")
         self.gains.update({nome: round(valor, 4) * 100 for nome, valor in ganhos.items()})
 
     def carregar_ganhos(self):
