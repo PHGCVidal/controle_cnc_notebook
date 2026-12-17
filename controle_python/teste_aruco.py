@@ -132,6 +132,7 @@ def main():
 
     ultimo_tempo_envio = time.time()
     movimento_liberado = False
+    parada_na_tolerancia = True
     ir_para_home = False
     home_cancelado = False
     ultimo_comando_home = None
@@ -301,7 +302,8 @@ def main():
             tolerancia_mm = ensaio.tolerancia_mm if ensaio.ativo else TOLERANCIA_MM
             if ir_para_home:
                 erro_anterior_x, erro_anterior_y = dx_mm, dy_mm
-            elif not movimento_liberado or dist_mm <= tolerancia_mm:
+            elif (not movimento_liberado or
+                  (dist_mm <= tolerancia_mm and (ensaio.ativo or parada_na_tolerancia))):
                 integral_x = 0.0; integral_y = 0.0
                 frequencia_x = 0.0; frequencia_y = 0.0
             else:
@@ -436,6 +438,7 @@ def main():
             "serial": serial_conectada,
             "armed": movimento_liberado,
             "home": ir_para_home,
+            "parada_na_tolerancia": parada_na_tolerancia,
             "pasta_csv_ganhos": ensaio.pasta_csv,
             "teste_ganhos": (
                 f"TESTE {'XY'[ensaio.eixo]} {ensaio.degrau:+.1f} mm | "
@@ -489,6 +492,8 @@ def main():
                     ultimo_tempo_envio = 0.0
                 else:
                     print("Teste requer serial ativa, ArUco do eixo visivel e margem livre.")
+        elif key in (ord('o'), ord('O')) and not ir_para_home:
+            parada_na_tolerancia = not parada_na_tolerancia
         elif key in (ord('t'), ord('T')) and not ir_para_home and not movimento_liberado:
             ensaio.configurando = True
             ensaio.degrau = -abs(ensaio.degrau)

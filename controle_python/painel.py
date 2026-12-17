@@ -376,6 +376,8 @@ class Painel:
                 self.link_pasta_csv = (pasta, (link_x - 4, h - 40, 96, 22))
                 label(canvas, "Abrir pasta", link_x, h - 24, 0.47, TEXT, 1)
                 cv2.line(canvas, (link_x, h - 21), (link_x + 80, h - 21), CYAN, 1)
+        label(canvas, f"O parada na tolerancia: {'LIGADA' if state['parada_na_tolerancia'] else 'DESLIGADA'}",
+              margin, h - 47, 0.47, GREEN if state['parada_na_tolerancia'] else ORANGE, 1)
         label(canvas, "ESPACO armar  |  H home  |  C tara  |  I identificacao  |  B analise  |  T teste de ganhos", margin, h - 10, 0.44, MUTED)
         label(canvas, "M minimizar  |  F11 tela cheia  |  Q fechar",
               w - margin - 310, h - 10, 0.44, MUTED)
