@@ -11,7 +11,7 @@ from ensaio_ganhos import EnsaioGanhos
 
 ID_EIXO = 1
 ID_POSICAO = 0
-CAMERA_INDEX = 1
+CAMERA_INDEX = 0
 
 CAMERA_MATRIX = np.array([
     [879.76488,   0.00000, 313.06010],
